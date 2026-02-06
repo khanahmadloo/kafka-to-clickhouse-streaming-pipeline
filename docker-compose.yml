@@ -1,0 +1,155 @@
+
+services:
+
+  # =========================
+  # ZooKeeper Service
+  # Required for classic (non-KRaft) Kafka clusters
+  # =========================
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0     # Official Confluent ZooKeeper image
+    container_name: zookeeper                  # Fixed container name for stable DNS
+    hostname: zookeeper                        # Hostname inside Docker network
+    ports:
+      - "2181:2181"                            # Expose ZooKeeper client port to host
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181              # Port ZooKeeper listens on
+      ZOOKEEPER_TICK_TIME: 2000                # Basic ZooKeeper timing configuration
+    networks:
+      - kafka-net                              # Attach to shared Kafka network
+
+  # =========================
+  # Kafka Broker (Single Broker Setup)
+  # =========================
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0         # Official Confluent Kafka broker image
+    container_name: kafka                      # Container name used for DNS resolution
+    hostname: kafka                            # Internal hostname inside Docker network
+    ports:
+      - "9092:9092"                            # Expose Kafka to host (CLI, tools)
+    depends_on:
+      - zookeeper                              # Ensure ZooKeeper starts first
+    environment:
+      KAFKA_BROKER_ID: 1                       # Unique broker ID (single broker)
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181  # ZooKeeper connection string
+
+      # --- Kafka Listener Configuration ---
+      # Kafka listens on all interfaces inside the container
+      # 9092  -> external access (host machine)
+      # 29092 -> internal Docker network access
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_INTERNAL://0.0.0.0:29092
+
+      # Addresses advertised to Kafka clients
+      # localhost:9092 -> host-based clients
+      # kafka:29092    -> Docker-based services (Connect, ksqlDB, etc.)
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092,PLAINTEXT_INTERNAL://kafka:29092
+
+      # Map listener names to security protocols
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_INTERNAL:PLAINTEXT
+
+      # Use internal listener for broker-to-broker communication
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT_INTERNAL
+
+      # --- Single Broker Safety Settings ---
+      # Required to allow internal Kafka topics with replication factor 1
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+
+    networks:
+      - kafka-net                              # Attach to shared Kafka network
+
+  # =========================
+  # ksqlDB Server
+  # Stream Processing Layer
+  # =========================
+  ksqldb-server:
+    image: confluentinc/cp-ksqldb-server:7.3.3 # Stable ksqlDB server image
+    container_name: ksqldb-server              # Fixed container name
+    hostname: ksqldb-server                    # Internal hostname
+    ports:
+      - "8088:8088"                            # Expose ksqlDB REST API to host
+    depends_on:
+      - kafka                                  # Ensure Kafka is available first
+    environment:
+      KSQL_BOOTSTRAP_SERVERS: kafka:29092      # Kafka bootstrap servers (internal listener)
+      KSQL_LISTENERS: http://0.0.0.0:8088      # Address ksqlDB listens on
+      KSQL_SERVICE_ID: ksqldb_service_01       # Unique service ID for state management
+      KSQL_STREAMS_AUTO_OFFSET_RESET: earliest # Read streams from beginning
+      KSQL_STREAMS_REPLICATION_FACTOR: 1       # Single broker replication factor
+    networks:
+      - kafka-net                              # Attach to shared Kafka network
+
+  # =========================
+  # Kafka Connect
+  # Integration Layer (Sink / Source Connectors)
+  # =========================
+  kafka-connect:
+    image: confluentinc/cp-kafka-connect:7.5.0 # Official Kafka Connect image
+    container_name: kafka-connect              # Container name for REST access
+    hostname: kafka-connect                    # Internal hostname
+    ports:
+      - "18083:8083"                            # Expose Kafka Connect REST API
+    depends_on:
+      - kafka                                  # Kafka must be running first
+    environment:
+      CONNECT_BOOTSTRAP_SERVERS: kafka:29092   # Kafka bootstrap servers (internal listener)
+      CONNECT_REST_PORT: 8083                  # REST API port
+      CONNECT_GROUP_ID: kafka-connect-group    # Consumer group ID for Connect cluster
+
+      # --- Kafka Connect Internal Topics ---
+      CONNECT_CONFIG_STORAGE_TOPIC: _connect-configs
+      CONNECT_OFFSET_STORAGE_TOPIC: _connect-offsets
+      CONNECT_STATUS_STORAGE_TOPIC: _connect-status
+
+      # Replication factors for internal topics (single broker)
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 1
+
+      # --- Data Converters ---
+      CONNECT_KEY_CONVERTER: org.apache.kafka.connect.storage.StringConverter
+      CONNECT_VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+
+      # --- REST & Plugin Configuration ---
+      CONNECT_REST_ADVERTISED_HOST_NAME: kafka-connect
+      CONNECT_PLUGIN_PATH: /usr/share/java,/usr/share/confluent-hub-components
+
+    volumes:
+      - ./connect-plugins:/usr/share/confluent-hub-components  # Mount custom connectors
+
+    networks:
+      - kafka-net                              # Attach to shared Kafka network
+
+  # =========================
+  # ClickHouse
+  # Analytical Database Layer
+  # =========================
+  clickhouse:
+    image: clickhouse/clickhouse-server:latest # Official ClickHouse server image
+    container_name: clickhouse                 # Fixed container name
+    hostname: clickhouse                       # Internal hostname
+    ports:
+      - "8123:8123"                            # HTTP interface (SQL, BI tools)
+      - "9000:9000"                            # Native TCP interface
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse    # Persistent data storage
+    ulimits:
+      nofile:
+        soft: 262144                           # Increase file descriptor limit
+        hard: 262144                           # Required for high-performance analytics
+    networks:
+      - kafka-net                              # Attach to shared Kafka network
+
+# =========================
+# Persistent Volumes
+# =========================
+volumes:
+  clickhouse_data:                             # Volume for ClickHouse data persistence
+
+# =========================
+# Docker Network
+# =========================
+networks:
+  kafka-net:
+    driver: bridge                             # User-defined bridge network
